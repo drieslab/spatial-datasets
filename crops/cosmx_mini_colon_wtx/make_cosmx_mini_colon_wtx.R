@@ -1,19 +1,9 @@
 #!/usr/bin/env Rscript
-# Build cosmx_mini_colon_wtx: one whole field of view of slide S0 of Bruker's
-# CosMx Human Whole Transcriptome colon run, in the vendor flat-file layout, and
-# the zip that GiottoData downloads.
+# Builds cosmx_mini_colon_wtx, one field of view of Bruker's CosMx WTx colon run
+# (slide S0) in the vendor flat-file layout, and its zip. See README.md.
 #
-#   COSMX_COLON_DIR=/path/to/colon_discovery \
-#   COSMX_MINI_OUTDIR=/path/to/out \
-#     Rscript make_cosmx_mini_colon_wtx.R [fov]
-#
-# COSMX_COLON_DIR holds S0_exprMat_file.csv.gz, S0_metadata_file.csv.gz,
-# S0_fov_positions_file.csv.gz and S0-polygons.csv.gz as Bruker reissued it on
-# 2026-11-17. The 11.4 GB transcript file is read from COSMX_TX_FILE when set
-# (the whole file, or its rows of the FOV), else streamed from Bruker up to the
-# end of the FOV. The FOV defaults to 71. Writes <out>/cosmx_mini_colon_wtx/ and
-# <out>/cosmx_mini_colon_wtx.zip and refuses to overwrite either. With
-# SOURCE_DATE_EPOCH set, two builds give the same sha256 (same gzip and zip).
+#   COSMX_COLON_DIR=/path/to/colon_discovery COSMX_MINI_OUTDIR=/path/to/out \
+#     [COSMX_TX_FILE=/path/to/S0_tx_file.csv.gz] Rscript make_cosmx_mini_colon_wtx.R [fov]
 
 suppressPackageStartupMessages({
     library(data.table)
@@ -28,9 +18,10 @@ POLY_MD5 <- "89d87af49252edf875cdda1d57062761"
 TX_BYTES <- 11397927299
 RENAME <- c(C4B_2 = "C4B-2", GTF2H2C_2 = "GTF2H2C-2")
 
+fail <- function(...) stop("[make_cosmx_mini_colon_wtx] ", ..., call. = FALSE)
 env <- function(v) {
     x <- Sys.getenv(v)
-    if (!nzchar(x)) stop(sprintf("[%s] set %s", NAME, v), call. = FALSE)
+    if (!nzchar(x)) fail("set ", v)
     x
 }
 SRC <- normalizePath(env("COSMX_COLON_DIR"), mustWork = TRUE)
@@ -39,12 +30,12 @@ ROOT <- normalizePath(env("COSMX_MINI_OUTDIR"), mustWork = TRUE)
 
 args <- commandArgs(trailingOnly = TRUE)
 FOV <- if (length(args)) as.integer(args[[1]]) else 71L
-stopifnot(length(FOV) == 1L, !is.na(FOV))
+if (length(FOV) != 1L || is.na(FOV)) fail("the FOV must be one integer")
 
 OUT <- file.path(ROOT, NAME)
 ZIP <- file.path(ROOT, paste0(NAME, ".zip"))
 if (dir.exists(OUT) || file.exists(ZIP)) {
-    stop(sprintf("[%s] %s or its zip already exists", NAME, OUT), call. = FALSE)
+    fail(OUT, " or its zip already exists")
 }
 SELF <- normalizePath(sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE)[[1]]))
 sde <- Sys.getenv("SOURCE_DATE_EPOCH")
@@ -54,8 +45,7 @@ FILES <- c(expr = "S0_exprMat_file.csv.gz", meta = "S0_metadata_file.csv.gz", po
            fovpos = "S0_fov_positions_file.csv.gz", tx = "S0_tx_file.csv.gz")
 src <- function(k) file.path(SRC, FILES[[k]])
 if (!identical(unname(tools::md5sum(src("poly"))), POLY_MD5)) {
-    stop(sprintf("[%s] %s is not the polygon file Bruker reissued on 2026-11-17 (md5 %s)", NAME, src("poly"),
-                 POLY_MD5), call. = FALSE)
+    fail(sprintf("%s is not the polygon file Bruker reissued on 2026-11-17 (md5 %s)", src("poly"), POLY_MD5))
 }
 
 dir.create(OUT)
@@ -66,7 +56,7 @@ msg <- function(...) cat(sprintf("[%5.1f s] ", as.numeric(Sys.time() - t0, units
 keep_fov <- function(k) {
     cmd <- sprintf("gzip -dc '%s' | LC_ALL=C awk 'NR == 1 || index($0, \"%d,\") == 1' | gzip -n -9 > '%s'",
                    src(k), FOV, file.path(OUT, FILES[[k]]))
-    stopifnot(system(cmd) == 0L)
+    if (system(cmd) != 0L) fail("cutting ", FILES[[k]], " failed")
     msg(FILES[[k]])
 }
 for (k in c("expr", "meta", "poly", "fovpos")) keep_fov(k)
@@ -83,7 +73,8 @@ awk_tx <- sprintf(paste0(
 # the reader stops early, so the upstream gzip and curl lose their pipe: the checks below catch a short read
 tx_in <- if (nzchar(TX_SRC)) sprintf("gzip -dc '%s' 2> /dev/null", normalizePath(TX_SRC, mustWork = TRUE)) else
     sprintf("curl -s --fail '%s%s' 2> /dev/null | gzip -dc 2> /dev/null", SOURCE_URL, FILES[["tx"]])
-stopifnot(system(sprintf("%s | %s | gzip -n -9 > '%s'", tx_in, awk_tx, file.path(OUT, FILES[["tx"]]))) == 0L)
+if (system(sprintf("%s | %s | gzip -n -9 > '%s'", tx_in, awk_tx, file.path(OUT, FILES[["tx"]]))) != 0L)
+    fail("cutting ", FILES[["tx"]], " failed")
 n_renamed <- as.integer(readLines(renamed_file))
 msg(FILES[["tx"]], if (nzchar(TX_SRC)) "" else " (streamed)")
 
@@ -103,11 +94,15 @@ inside <- function(d) all(d$x_global_px >= win$x_min, d$x_global_px <= win$x_max
 per_cell <- merge(data.table(cell_ID = expr$cell_ID, matrix = rowSums(as.matrix(expr[, ..feats]))),
                   tx[cell_ID > 0L, .(transcripts = .N), by = cell_ID], by = "cell_ID", all = TRUE)
 per_cell[is.na(transcripts), transcripts := 0L]
-stopifnot(identical(pos$FOV, FOV), all(c(expr$fov, meta$fov, poly$fov, tx$fov) == FOV),
-          setequal(expr$cell_ID, meta$cell_ID), setequal(expr$cell_ID, poly$cellID),
-          "a cell's transcripts do not add up to its matrix row" = isTRUE(all(per_cell$matrix == per_cell$transcripts)),
-          "a transcript's target is not a matrix feature" = all(tx$target %in% feats),
-          inside(tx), inside(poly))
+checks <- c(
+    "fov_positions is not the kept FOV" = identical(pos$FOV, FOV),
+    "rows from another FOV" = all(c(expr$fov, meta$fov, poly$fov, tx$fov) == FOV),
+    "the matrix and the metadata have different cells" = setequal(expr$cell_ID, meta$cell_ID),
+    "the matrix and the polygons have different cells" = setequal(expr$cell_ID, poly$cellID),
+    "a cell's transcripts do not add up to its matrix row" = isTRUE(all(per_cell$matrix == per_cell$transcripts)),
+    "a transcript's target is not a matrix feature" = all(tx$target %in% feats),
+    "coordinates outside the FOV tile" = inside(tx) && inside(poly))
+if (!all(checks)) fail(paste(names(checks)[!checks], collapse = "; "))
 
 counts <- list(
     cells = nrow(expr),
@@ -170,13 +165,12 @@ manifest <- list(
 writeLines(toJSON(manifest, auto_unbox = TRUE, pretty = TRUE, digits = NA, na = "null"),
            file.path(OUT, "crop_manifest.json"))
 
-# zip writes local mtimes and entries in the order given: pin both. The files sit at the
-# archive root, as in the earlier version of this dataset
+# zip records local mtimes and the entry order: pin both. Files at the root, as in v1
 entries <- sort(list.files(OUT), method = "radix")
 Sys.setFileTime(file.path(OUT, entries), STAMP)
 Sys.setenv(TZ = "UTC")
 owd <- setwd(OUT)
 status <- system2("zip", c("-X", "-q", shQuote(ZIP), "-@"), input = entries)
 setwd(owd)
-stopifnot(status == 0L)
+if (status != 0L) fail("zip failed")
 msg("zip ", file.size(ZIP), " bytes, sha256 ", paste0(openssl::sha256(file(ZIP))))

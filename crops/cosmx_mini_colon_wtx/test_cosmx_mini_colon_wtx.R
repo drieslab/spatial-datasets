@@ -31,6 +31,8 @@ for (f in m$files) {
     check(isTRUE(size == f$bytes_fixture), sprintf("%s is %s bytes, the manifest says %s", f$file, size,
                                                    f$bytes_fixture))
 }
+total <- sum(file.size(list.files(DIR, full.names = TRUE)))
+check(total <= 50e6, sprintf("the fixture is %.1f MB, over 50 MB", total / 1e6))
 
 rd <- function(f, ...) fread(file.path(DIR, f), ...)
 expr <- rd("S0_exprMat_file.csv.gz")
