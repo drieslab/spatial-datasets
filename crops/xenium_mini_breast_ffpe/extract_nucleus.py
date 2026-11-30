@@ -1,20 +1,6 @@
 #!/usr/bin/env python3
-"""Extract nucleus boundaries for the cropped cells from the vendor cells.zarr.
-
-The zarr->parquet conversion the builder consumes emits cell boundaries only,
-so nucleus_boundaries.parquet has to come straight from cells.zarr
-polygon_sets/0 ("DAPI-based nuclei segmentation"). The published
-xenium_mini_lung_ffpe fixture ships this file, which is why the Xenium mini
-does too.
-
-Also reports the nucleus segmentation-method split for the kept cells, so
-experiment.xenium's segmented_nucleus_* fields can be recomputed for the crop
-instead of carrying the section's values.
-
-NOTE: a cell may own more than one nucleus ring -- 6,232 of 254,480 do on this
-section. The rings are written one row per vertex, keyed by cell_id, exactly
-as the vendor's legacy nucleus_boundaries.parquet is.
-"""
+"""Writes nucleus_boundaries.parquet for the kept cells from cells.zarr
+polygon_sets/0, and their nucleus segmentation methods for experiment.xenium."""
 import argparse, json, zipfile
 import numpy as np, imagecodecs
 import pyarrow as pa, pyarrow.parquet as pq
@@ -84,13 +70,13 @@ def main():
         v = verts[r, :2 * k]
         rows_id.extend([ring_name[r]] * k)
         rows_x.append(v[0::2]); rows_y.append(v[1::2])
-    vx = np.concatenate(rows_x).astype(np.float64) - a.xmin
-    vy = np.concatenate(rows_y).astype(np.float64) - a.ymin
+    # back to the vendor's float32; exact, as the shift is a whole number of um
+    vx = (np.concatenate(rows_x).astype(np.float64) - a.xmin).astype(np.float32)
+    vy = (np.concatenate(rows_y).astype(np.float64) - a.ymin).astype(np.float32)
 
     tbl = pa.table({"cell_id": pa.array(rows_id, type=pa.string()),
                     "vertex_x": pa.array(vx), "vertex_y": pa.array(vy)})
-    # same ordering rule as every other file the builder writes, so the
-    # fixture's sha256 does not depend on iteration order
+    # fixed order, so the sha256 is stable
     tbl = tbl.sort_by([("cell_id", "ascending"),
                        ("vertex_y", "ascending"), ("vertex_x", "ascending")])
     pq.write_table(tbl, a.out, compression="zstd")

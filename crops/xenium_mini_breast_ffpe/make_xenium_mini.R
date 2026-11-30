@@ -1,64 +1,46 @@
 #!/usr/bin/env Rscript
-# ---------------------------------------------------------------------------
-# Build the Xenium mini fixture: a square crop of the S1_Bot breast section,
-# written in 10x's LEGACY parquet/MEX layout so it loads under stock
-# Giotto::createGiottoXeniumObject() with no GiottoDisk and no zarr reader.
+# Builds xenium_mini_breast_ffpe: a square window of 10x's S1_Bot breast section
+# in the legacy parquet/MEX layout, which stock createGiottoXeniumObject() reads.
+# See README.md.
 #
-#   Rscript make_xenium_mini.R [window_um]
-#
-# Legacy, not zarr: a fixture is only useful if it loads on a released stack.
-# Subsetting a zarr export would mean reproducing 10x's 7-level tile grid and
-# reading it back would need GiottoDisk dev plus Rarr.
-#
-# ACCEPTED TRADE-OFF: the mini does NOT exercise the zarr reader. Say so when
-# handing it to anyone; the full tutorial covers that path.
-#
-# The crop is TRANSLATED TO THE ORIGIN, spanning [0, window] in both axes.
-# That is not cosmetic: readers anchor a morphology image at (0, 0), so a
-# cropped image beside untranslated coordinates is misregistered by exactly
-# the crop offset. crop_manifest.json records the shift under crop$translation.
-#
-# What it contains, and how each file was made, is recorded per-file in the
-# crop_manifest.json this script writes. Short version: cells, cell and
-# nucleus boundaries, transcripts, the vendor MEX matrix, one morphology
-# channel (DAPI), gene_panel.json and a crop-scoped experiment.xenium.
-# ---------------------------------------------------------------------------
+#   XENIUM_ZARR_DIR=<source bundle> XENIUM_MINI_OUTDIR=<out>/xenium_mini_breast_ffpe \
+#     Rscript make_xenium_mini.R [window_um [x_min y_min]]
 suppressMessages({
   library(arrow); library(GiottoDisk); library(data.table)
   library(Matrix); library(jsonlite)
 })
+fail <- function(...) stop("[make_xenium_mini] ", ..., call. = FALSE)
 
-HERE   <- "/projectnb/rd-spat/HOME/vjarzabe/Xenium_Tutorial/scc_xenium_tutorial"
-XD     <- Sys.getenv("XENIUM_ZARR_DIR", file.path(HERE, "xenium_zarr"))
-OUTDIR <- Sys.getenv("XENIUM_MINI_OUTDIR",
-                     file.path(HERE, "mini", "data", "xenium_mini_breast_ffpe"))
-WORK   <- file.path(HERE, "mini", ".work")
-SIZE_CAP_MB <- 50
+# the python helpers sit beside this script
+HERE   <- dirname(normalizePath(sub("^--file=", "",
+                                    grep("^--file=", commandArgs(FALSE), value = TRUE)[1])))
+XD     <- Sys.getenv("XENIUM_ZARR_DIR")
+OUTDIR <- Sys.getenv("XENIUM_MINI_OUTDIR")
+if (!nzchar(XD) || !nzchar(OUTDIR))
+  fail("set XENIUM_ZARR_DIR (the source bundle) and XENIUM_MINI_OUTDIR")
+WORK   <- Sys.getenv("XENIUM_MINI_WORK", file.path(dirname(OUTDIR), ".xenium_mini_work"))
+SIZE_CAP_MB  <- 50   # any one file
+TOTAL_CAP_MB <- 50   # the whole fixture, unpacked
 
-# The morphology channel to ship, and the interpreter that can decode it.
-# Only DAPI: all four channels re-encode to 89.1 MB, which would put the
-# archive at 123 MB, over the 100 MB ceiling. DAPI alone is 23.6 MB.
-# crop_morphology.py explains why this cannot be done in R.
+# DAPI only: all four channels would be about four times its size
 MORPH_CH <- "ch0000_dapi.ome.tif"
-PYTHON   <- Sys.getenv("XENIUM_MINI_PYTHON",
-                       "/share/pkg.8/python3/3.13.8/install/bin/python3")
+PYTHON   <- Sys.getenv("XENIUM_MINI_PYTHON", "python3")
 
-# The zarr reader fixes this script used to patch in locally are upstream as of
-# GiottoDisk #86 (2026-10-02), so nothing is sourced here any more.
-
+# no arguments: the published window; window_um alone: the best window on a
+# grid of that size; window_um x_min y_min: that window
 args <- commandArgs(trailingOnly = TRUE)
-WINDOW_UM <- if (length(args)) as.numeric(args[[1]]) else 1200
+WINDOW_UM <- if (length(args)) as.numeric(args[[1]]) else 1000
+ORIGIN_UM <- if (length(args) >= 3) as.numeric(args[2:3]) else
+  if (!length(args)) c(2600, 3800) else NULL
 
 dir.create(WORK, recursive = TRUE, showWarnings = FALSE)
-# The shipped fixture is a published artifact whose sha256 is quoted in the
-# GiottoData manifest, so refuse to overwrite one. Build elsewhere with
-# XENIUM_MINI_OUTDIR, or set XENIUM_MINI_OVERWRITE=1 and re-record the hash.
+# a published fixture's sha256 is recorded in GiottoData, so replacing one is explicit
 if (dir.exists(OUTDIR) && length(list.files(OUTDIR)) &&
     !nzchar(Sys.getenv("XENIUM_MINI_OVERWRITE"))) {
-  stop(sprintf(paste0(
+  fail(sprintf(paste0(
     "refusing to overwrite an existing fixture at\n  %s\n",
     "set XENIUM_MINI_OUTDIR to build elsewhere, or XENIUM_MINI_OVERWRITE=1 ",
-    "to replace it."), OUTDIR), call. = FALSE)
+    "to replace it."), OUTDIR))
 }
 
 dir.create(OUTDIR, recursive = TRUE, showWarnings = FALSE)
@@ -67,14 +49,12 @@ ns <- asNamespace("GiottoDisk")
 step <- function(...) cat(sprintf("[mini] %s\n", paste0(...)))
 
 # --- 1. full-section cells + boundaries as parquet -------------------------
-# xeniumZarrToParquet() writes them under 10x's own legacy names, so these are
-# the files that get cropped rather than anything bespoke.
 if (!file.exists(file.path(WORK, "cells.parquet"))) {
   step("converting cells + cell_boundaries from zarr")
   xeniumZarrToParquet(xenium_dir = XD, output_dir = WORK,
                       what = c("cells", "cell_boundaries"),
                       overwrite = TRUE, verbose = TRUE)
-} else step("reusing cached cells/cell_boundaries in .work/")
+} else step("reusing cached cells/cell_boundaries in the work folder")
 
 cells <- as.data.table(read_parquet(file.path(WORK, "cells.parquet")))
 step(sprintf("full section: %s cells, x %.0f-%.0f um, y %.0f-%.0f um",
@@ -83,8 +63,6 @@ step(sprintf("full section: %s cells, x %.0f-%.0f um, y %.0f-%.0f um",
              min(cells$y_centroid), max(cells$y_centroid)))
 
 # --- 2. vendor cell x gene matrix, in memory -------------------------------
-# 280 genes x 254,480 cells of int counts is small; the transcripts are the
-# only thing here that needs streaming.
 step("reading vendor cell_feature_matrix from zarr")
 cfm_path <- ns$.zarr_find_product(XD, "cell_feature_matrix")
 inp <- tenxZarrInput(cfm_path, feature_id_col = 2L)
@@ -102,10 +80,7 @@ step(sprintf("vendor matrix: %d features x %s cells, %s nonzero",
              format(length(cfm@x), big.mark = ",")))
 
 # --- 3. choose the window --------------------------------------------------
-# Scored on cell count AND lineage diversity, so the fixture contains tumour,
-# stroma and immune rather than a dense block of one thing. Each cell is given
-# a crude argmax label over a few canonical panel genes -- good enough to pick
-# a window, and never written out.
+# scored on the diversity of a crude per-cell lineage label, then cell count
 probe <- list(
   epithelial = c("KRT8", "KRT18", "EPCAM", "ELF3", "FOXA1"),
   tumor      = c("ERBB2", "MKI67", "TOP2A", "CCNE1"),
@@ -121,23 +96,26 @@ lab <- colnames(score_mat)[max.col(score_mat, ties.method = "first")]
 lab[rowSums(score_mat) == 0] <- NA_character_
 cells[, probe_label := lab[match(cell_id, colnames(cfm))]]
 
-cells[, `:=`(gx = floor(x_centroid / WINDOW_UM),
-             gy = floor(y_centroid / WINDOW_UM))]
 shannon <- function(x) { x <- x[!is.na(x)]; if (!length(x)) return(0)
                          p <- prop.table(table(x)); -sum(p * log(p)) }
-grid <- cells[, .(n = .N, H = shannon(probe_label)), by = .(gx, gy)]
-grid <- grid[n >= 500]
-stopifnot("no candidate window has >= 500 cells" = nrow(grid) > 0)
-# rank on diversity first, cell count as the tiebreak
-grid[, rank_score := scale(H)[, 1] + 0.5 * scale(log10(n))[, 1]]
-setorder(grid, -rank_score)
-win <- grid[1]
-
-XMIN <- win$gx * WINDOW_UM; XMAX <- XMIN + WINDOW_UM
-YMIN <- win$gy * WINDOW_UM; YMAX <- YMIN + WINDOW_UM
+if (is.null(ORIGIN_UM)) {
+  cells[, `:=`(gx = floor(x_centroid / WINDOW_UM),
+               gy = floor(y_centroid / WINDOW_UM))]
+  grid <- cells[, .(n = .N, H = shannon(probe_label)), by = .(gx, gy)]
+  grid <- grid[n >= 500]
+  if (!nrow(grid)) fail("no candidate window has >= 500 cells")
+  grid[, rank_score := scale(H)[, 1] + 0.5 * scale(log10(n))[, 1]]
+  setorder(grid, -rank_score)
+  XMIN <- grid$gx[1] * WINDOW_UM; YMIN <- grid$gy[1] * WINDOW_UM
+} else {
+  XMIN <- ORIGIN_UM[1]; YMIN <- ORIGIN_UM[2]
+}
+XMAX <- XMIN + WINDOW_UM; YMAX <- YMIN + WINDOW_UM
+in_win <- cells[x_centroid >= XMIN & x_centroid < XMAX &
+                y_centroid >= YMIN & y_centroid < YMAX]
 step(sprintf("window %.0f um at x [%.0f, %.0f], y [%.0f, %.0f]: %d cells, H = %.2f",
-             WINDOW_UM, XMIN, XMAX, YMIN, YMAX, win$n, win$H))
-print(cells[gx == win$gx & gy == win$gy, .N, by = probe_label][order(-N)])
+             WINDOW_UM, XMIN, XMAX, YMIN, YMAX, nrow(in_win), shannon(in_win$probe_label)))
+print(in_win[, .N, by = probe_label][order(-N)])
 
 # --- 4. crop ---------------------------------------------------------------
 keep_cells <- cells[x_centroid >= XMIN & x_centroid < XMAX &
@@ -146,114 +124,99 @@ keep_ids <- keep_cells$cell_id
 step(sprintf("kept %s cells", format(length(keep_ids), big.mark = ",")))
 
 out_cells <- copy(keep_cells)
-out_cells[, c("probe_label", "gx", "gy") := NULL]
-# Shift the crop to the origin. A reader anchors every image at (0, 0)
-# (`rescale(img, micron, x0 = 0, y0 = 0)`) and has no way to learn an offset,
-# so source-frame coordinates would put the image 2400 um left and 3600 um
-# above the cells.
+out_cells[, intersect(c("probe_label", "gx", "gy"), names(out_cells)) := NULL]
+# readers anchor the image at (0, 0), so the crop is shifted to the origin
 out_cells[, `:=`(x_centroid = x_centroid - XMIN,
                  y_centroid = y_centroid - YMIN,
                  nucleus_centroid_x = nucleus_centroid_x - XMIN,
                  nucleus_centroid_y = nucleus_centroid_y - YMIN)]
 write_parquet(out_cells, file.path(OUTDIR, "cells.parquet"), compression = "zstd")
 
-bounds <- as.data.table(read_parquet(file.path(WORK, "cell_boundaries.parquet")))
+bounds_tbl <- read_parquet(file.path(WORK, "cell_boundaries.parquet"), as_data_frame = FALSE)
+bounds <- as.data.table(bounds_tbl)
 bounds <- bounds[cell_id %chin% keep_ids]
 bounds[, `:=`(vertex_x = vertex_x - XMIN, vertex_y = vertex_y - YMIN)]
-write_parquet(bounds, file.path(OUTDIR, "cell_boundaries.parquet"),
-              compression = "zstd")
+write_parquet(arrow_table(bounds)$cast(bounds_tbl$schema),
+              file.path(OUTDIR, "cell_boundaries.parquet"), compression = "zstd")
 step(sprintf("boundaries: %s vertex rows over %s cells",
              format(nrow(bounds), big.mark = ","),
              format(uniqueN(bounds$cell_id), big.mark = ",")))
 
-# Nucleus boundaries come from cells.zarr polygon_sets/0: the zarr->parquet
-# conversion emits cell rings only. The published xenium_mini_lung_ffpe ships
-# this file, so this one does.
-# A cell may own several nucleus rings, and Giotto then falls back to
-# synthetic poly_IDs, so the layer does not join to cell_id. Upstream
-# behaviour; the lung fixture does the same. Quantified in the manifest.
+# from polygon_sets/0: the zarr->parquet conversion writes cell rings only
 nuc_stats_json <- file.path(WORK, "nucleus_stats.json")
-rc <- system2(PYTHON, c("-I", shQuote(file.path(HERE, "mini", "extract_nucleus.py")),
+rc <- system2(PYTHON, c("-I", shQuote(file.path(HERE, "extract_nucleus.py")),
                         "--cells-zarr", shQuote(file.path(XD, "cells.zarr.zip")),
                         "--keep-cells", shQuote(file.path(OUTDIR, "cells.parquet")),
                         "--xmin", XMIN, "--ymin", YMIN,
                         "--out", shQuote(file.path(OUTDIR, "nucleus_boundaries.parquet")),
                         "--stats-out", shQuote(nuc_stats_json)))
-if (rc != 0L) stop("extract_nucleus.py failed (exit ", rc, ")", call. = FALSE)
+if (rc != 0L) fail("extract_nucleus.py failed (exit ", rc, ")")
 nuc_stats <- fromJSON(nuc_stats_json, simplifyVector = TRUE)
 step(sprintf("nucleus: %s rings over %s cells",
              format(nuc_stats$rings, big.mark = ","),
              format(nuc_stats$cells_with_nucleus, big.mark = ",")))
 
-# Transcripts are cropped on COORDINATE, not on cell_id: the transcripts zarr
-# stores no per-transcript assignment at all (its tile arrays are
-# codeword_identity, gene_identity, gene_offset, id, location, quality_score,
-# status, uuid, valid). The assignment is recovered from the segmentation
-# masks in step 4b below -- see recover_assignment.py.
-TXC <- file.path(HERE, "full", "vault", "artifacts", "zarr_cache")
-tx_dir <- list.files(TXC, pattern = "^transcripts$", recursive = TRUE,
-                     include.dirs = TRUE, full.names = TRUE)
-stopifnot("no cached transcripts conversion found -- run verify_ingest.R first" =
-            length(tx_dir) > 0)
+# cropped on coordinates: the transcripts zarr holds no cell assignment (see 4b).
+# XENIUM_TX_PARQUET can name an existing unfiltered conversion of the same bundle.
+tx_dir <- Sys.getenv("XENIUM_TX_PARQUET")
+if (!nzchar(tx_dir)) {
+  tx_dir <- file.path(WORK, c("transcripts", "transcripts.parquet"))
+  if (!any(file.exists(tx_dir))) {
+    step("converting transcripts from zarr (qv unfiltered)")
+    xeniumZarrToParquet(xenium_dir = XD, output_dir = WORK, what = "transcripts",
+                        overwrite = TRUE, verbose = TRUE)
+  } else step("reusing cached transcripts in the work folder")
+  tx_dir <- tx_dir[file.exists(tx_dir)][1]
+}
+tx_ds <- arrow::open_dataset(tx_dir)
 tx <- as.data.table(dplyr::collect(dplyr::filter(
-  arrow::open_dataset(tx_dir[[1]]),
+  tx_ds,
   x_location >= XMIN, x_location < XMAX,
   y_location >= YMIN, y_location < YMAX)))
-# transcript_id breaks ties so the row order -- and therefore the file's
-# sha256 -- is reproducible. 4,683 detections share an exact (x, y) with
-# another, and without a unique third key arrow's fragment read order decides
-# which comes first, so two builds of identical data hashed differently.
+# transcript_id breaks (x, y) ties, so the row order and sha256 are stable
 tx[, `:=`(x_location = x_location - XMIN, y_location = y_location - YMIN)]
 setorder(tx, y_location, x_location, transcript_id)
-write_parquet(tx, file.path(OUTDIR, "transcripts.parquet"), compression = "zstd")
+# R holds uint64 and float32 as double; cast back to the vendor's types
+write_parquet(arrow_table(tx)$cast(tx_ds$schema[names(tx)]),
+              file.path(OUTDIR, "transcripts.parquet"), compression = "zstd")
 step(sprintf("transcripts: %s detections, %d distinct features",
              format(nrow(tx), big.mark = ","), uniqueN(tx$feature_name)))
 
 # --- 4b. recover per-transcript cell assignment ----------------------------
-# Without this every transcript ships UNASSIGNED, which is not what a Xenium
-# export looks like (the vendor reports fraction_transcripts_assigned 0.759
-# for this section). cells.zarr carries masks/1, the cell-segmentation label
-# raster whose value at a pixel is the 1-based row index into the cells array;
-# masks/0 gives overlaps_nucleus the same way. Point-in-polygon is 10x further
-# off (0.962 against 0.996). Step 5a measures the result. nucleus_distance
-# stays NA: absent from the zarr and not documented precisely enough.
+# from the vendor's label masks: point-in-polygon is ten times further off (0.962 vs 0.996)
 tx_path <- file.path(OUTDIR, "transcripts.parquet")
-# The temp sits beside the output, not in WORK: file.rename() cannot cross a
-# filesystem, and it returns FALSE rather than throwing, so the build once
-# carried on and shipped the unassigned file.
+# beside the output: file.rename() cannot cross filesystems
 tx_tmp  <- file.path(OUTDIR, ".transcripts_assigned.parquet")
 asg_json <- file.path(WORK, "assignment_stats.json")
-rc <- system2(PYTHON, c("-I", shQuote(file.path(HERE, "mini", "recover_assignment.py")),
+rc <- system2(PYTHON, c("-I", shQuote(file.path(HERE, "recover_assignment.py")),
                         "--cells-zarr", shQuote(file.path(XD, "cells.zarr.zip")),
                         "--transcripts", shQuote(tx_path),
                         "--keep-cells",  shQuote(file.path(OUTDIR, "cells.parquet")),
                         "--xmin", XMIN, "--ymin", YMIN, "--window", WINDOW_UM,
                         "--out", shQuote(tx_tmp), "--stats-out", shQuote(asg_json)))
-if (rc != 0L) stop("recover_assignment.py failed (exit ", rc, ")", call. = FALSE)
-stopifnot("recover_assignment.py wrote no output" = file.exists(tx_tmp))
+if (rc != 0L) fail("recover_assignment.py failed (exit ", rc, ")")
+if (!file.exists(tx_tmp)) fail("recover_assignment.py wrote no output")
 asg_stats <- fromJSON(asg_json, simplifyVector = TRUE)
 if (!file.rename(tx_tmp, tx_path)) {
-    stopifnot("could not move the recovered transcripts into place" =
-                file.copy(tx_tmp, tx_path, overwrite = TRUE))
+    if (!file.copy(tx_tmp, tx_path, overwrite = TRUE))
+        fail("could not move the recovered transcripts into place")
     unlink(tx_tmp)
 }
 
-# Re-read the two recovered columns so every count below is taken from the
-# file that actually ships, not from the pre-assignment table in memory.
+# counts below come from the file that ships
 recovered <- as.data.table(read_parquet(tx_path,
                                         col_select = c("cell_id", "overlaps_nucleus")))
-stopifnot("recovered transcript count changed" = nrow(recovered) == nrow(tx))
+if (nrow(recovered) != nrow(tx)) fail("recovered transcript count changed")
 tx[, `:=`(cell_id = recovered$cell_id, overlaps_nucleus = recovered$overlaps_nucleus)]
 frac_assigned <- mean(tx$cell_id != "UNASSIGNED")
 step(sprintf("assignment: %s of %s transcripts in a cell (%.1f%%), %s nucleus-overlapping",
              format(sum(tx$cell_id != "UNASSIGNED"), big.mark = ","),
              format(nrow(tx), big.mark = ","), 100 * frac_assigned,
              format(sum(tx$overlaps_nucleus > 0), big.mark = ",")))
-# Shipping an all-UNASSIGNED fixture is the exact defect this step exists to
-# prevent, so refuse to build one. The vendor reports 0.759 for the section.
+# the vendor reports 0.759 for the section
 if (frac_assigned < 0.5)
-    stop(sprintf("only %.1f%% of transcripts were assigned -- recovery did not land",
-                 100 * frac_assigned), call. = FALSE)
+    fail(sprintf("only %.1f%% of transcripts were assigned; the recovery failed",
+                 100 * frac_assigned))
 
 # --- 5. vendor matrix for the kept cells, as a MEX triplet -----------------
 sub <- cfm[, keep_ids, drop = FALSE]
@@ -272,9 +235,7 @@ step(sprintf("MEX: %d features x %s cells", nrow(sub),
              format(ncol(sub), big.mark = ",")))
 
 # --- 5a. measure the recovery against the vendor's own matrix --------------
-# Per-cell TOTAL detections at qv >= 20 over all features: the filter the
-# vendor matrix applies. Counting every detection gives ratio 1.21, which
-# measures the qv filter instead. Written into crop_manifest.json.
+# qv >= 20 is the vendor matrix's filter; without it the ratio measures the filter (1.21)
 val <- local({
     a <- tx[qv >= 20 & cell_id != "UNASSIGNED", .N, by = cell_id]
     v <- Matrix::colSums(sub)[a$cell_id]
@@ -290,21 +251,18 @@ step(sprintf("vendor check: ratio %.5f, %.1f%% of cells exact, median %.5f, r %.
              val$median_cell_ratio, val$pearson_r))
 
 # --- 5b. morphology image --------------------------------------------------
-# Cropped and re-encoded by crop_morphology.py, which needs tifffile and
-# imagecodecs. If that interpreter is not available the build still produces a
-# usable fixture, just without the image, so this warns rather than stops.
+# without tifffile and imagecodecs the fixture still builds, with no image
 morph_src <- file.path(XD, "morphology_focus", MORPH_CH)
 morph_out <- file.path(OUTDIR, "morphology_focus", MORPH_CH)
 morph_px  <- fromJSON(file.path(XD, "experiment.xenium"))$pixel_size
 have_morph <- FALSE
 if (!file.exists(morph_src)) {
-  warning("no morphology source at ", morph_src, "; fixture ships no image",
-          call. = FALSE)
+  warning("[make_xenium_mini] no morphology source at ", morph_src,
+          "; fixture ships no image", call. = FALSE)
 } else {
   step("cropping + re-encoding ", MORPH_CH)
   morph_geom_json <- file.path(WORK, "morph_geom.json")
-  rc <- system2(PYTHON, c("-I", shQuote(file.path(HERE, "mini",
-                                                  "crop_morphology.py")),
+  rc <- system2(PYTHON, c("-I", shQuote(file.path(HERE, "crop_morphology.py")),
                           "--src", shQuote(morph_src),
                           "--out", shQuote(morph_out),
                           "--xmin", XMIN, "--xmax", XMAX,
@@ -314,7 +272,7 @@ if (!file.exists(morph_src)) {
   have_morph <- rc == 0L && file.exists(morph_out)
   if (have_morph) morph_geom <- fromJSON(morph_geom_json, simplifyVector = TRUE)
   if (!have_morph) {
-    warning("crop_morphology.py failed (status ", rc,
+    warning("[make_xenium_mini] crop_morphology.py failed (status ", rc,
             "); fixture ships no image", call. = FALSE)
   }
 }
@@ -324,13 +282,8 @@ invisible(file.copy(file.path(XD, "gene_panel.json"),
                     file.path(OUTDIR, "gene_panel.json"), overwrite = TRUE))
 xe <- fromJSON(file.path(XD, "experiment.xenium"), simplifyVector = TRUE)
 
-# experiment.xenium stays a VENDOR file: correct the fields that no longer
-# describe the shipped data, drop the ones naming files the fixture does not
-# contain, add nothing. A field that is now false is worse than one that is
-# absent. Crop provenance goes in crop_manifest.json, not here. Applied by
-# patch_experiment.py because jsonlite would re-round every float. The method
-# and area mappings were verified by reproducing the vendor's own
-# section-level values from the full cells.parquet first.
+# experiment.xenium stays a vendor file: stale fields corrected or dropped, none
+# added; patched in python because jsonlite would re-round every float
 meth <- keep_cells$segmentation_method
 frac_meth <- function(pattern) sum(grepl(pattern, meth, fixed = TRUE)) / length(meth)
 nuc_meth <- nuc_stats$methods
@@ -358,20 +311,14 @@ xe_patch <- list(
     segmented_nucleus_zstack_count = nuc_named("z stack"),
     segmented_nucleus_zstack_frac = nuc_named("z stack") / nuc_total,
     images = if (have_morph) {
-      # name only what the fixture ships: the 3D stack is not included
+      # the 3D stack is not shipped
       list(morphology_focus_filepath = file.path("morphology_focus", MORPH_CH))
     } else NULL
   ),
-  # I() keeps this an array: auto_unbox would collapse a one-element vector
-  # to a bare string, and the patcher would then iterate its characters and
-  # silently delete nothing.
+  # I(): auto_unbox would turn a one-element vector into a string
   delete = I(c(
     "xenium_explorer_files",          # names files the fixture does not ship
-    # Section-scoped and NOT derivable for a crop. region_area is a tissue-mask
-    # area with no crop equivalent, and the two rates are counts per unit of
-    # it. num_transcripts_high_quality and transcripts_per_cell have no
-    # definition that reproduces the vendor's own numbers from the files, so
-    # recomputing them would be a guess; thickness_... is a run-level optic.
+    # section-scoped values the files cannot reproduce for a crop
     "region_area",
     "transcripts_per_100um",
     "nuclear_transcripts_per_100um",
@@ -383,22 +330,14 @@ xe_patch <- list(
 xe_patch$set <- Filter(Negate(is.null), xe_patch$set)
 patch_json <- file.path(WORK, "experiment_patch.json")
 write(toJSON(xe_patch, auto_unbox = TRUE, digits = I(17)), patch_json)
-rc <- system2(PYTHON, c("-I", shQuote(file.path(HERE, "mini",
-                                                "patch_experiment.py")),
+rc <- system2(PYTHON, c("-I", shQuote(file.path(HERE, "patch_experiment.py")),
                         "--src", shQuote(file.path(XD, "experiment.xenium")),
                         "--out", shQuote(file.path(OUTDIR, "experiment.xenium")),
                         "--patch", shQuote(patch_json)))
-stopifnot("patch_experiment.py failed" = rc == 0L)
+if (rc != 0L) fail("patch_experiment.py failed (exit ", rc, ")")
 xe <- fromJSON(file.path(OUTDIR, "experiment.xenium"), simplifyVector = TRUE)
 
-# crop_manifest.json, GiottoData crop manifest SCHEMA V1:
-#   giotto-suite/GiottoData .claude/skills/add-spatial-dataset/crop_manifest.schema.json
-# Check a built archive against it before publishing anything:
-#   Rscript check_crop_manifest.R xenium_mini_breast_ffpe.zip xenium_mini_breast_ffpe
-# The top level is CLOSED (additionalProperties false), so only the keys the
-# schema names may appear; source, crop and counts accept platform extras.
-# The schema deliberately does not want panel, slide or pixel size repeated
-# here -- they are already in the experiment.xenium this archive carries.
+# GiottoData crop manifest schema v1 (closed top level); check with its check_crop_manifest.R
 xe_src  <- fromJSON(file.path(XD, "experiment.xenium"), simplifyVector = TRUE)
 bfiles  <- list.files(OUTDIR, recursive = TRUE, full.names = TRUE)
 relpath <- function(f) sub(paste0(OUTDIR, "/"), "", f, fixed = TRUE)
@@ -409,9 +348,7 @@ fsize   <- function(rel) {
                                               full.names = TRUE)))
   else unname(file.size(f))
 }
-# bytes_source is null wherever no single source file corresponds to the
-# shipped one. Three of these tables come out of the one cells.zarr.zip, and
-# naming its size three times would read as three source files.
+# bytes_source is NA where no single source file corresponds (three tables share cells.zarr.zip)
 fentry <- function(file, action, bytes_source, reason = NULL) {
   c(list(file = file, action = action),
     if (!is.null(reason)) list(reason = reason),
@@ -422,8 +359,7 @@ morph_other <- setdiff(list.files(file.path(XD, "morphology_focus")), MORPH_CH)
 manifest <- list(
   schema_version = "1",
   fixture_name = basename(OUTDIR),
-  # SOURCE_DATE_EPOCH pins this so two builds of the same data are
-  # bit-identical; left unset it records the real build time.
+  # SOURCE_DATE_EPOCH makes rebuilds byte-identical
   created = local({
     sde <- Sys.getenv("SOURCE_DATE_EPOCH")
     tm <- if (nzchar(sde)) as.POSIXct(as.numeric(sde), origin = "1970-01-01",
@@ -437,16 +373,15 @@ manifest <- list(
     preservation = "FFPE",
     dataset = xe_src$run_name,
     run_id = xe_src$region_name,
-    # the public 10x dataset page for the full run. The download is behind a
-    # free 10x registration, which the schema treats as public: the point of
-    # this field is that someone can get the run the crop was cut from.
     url = "https://www.10xgenomics.com/datasets/xenium-ffpe-human-breast-biomarkers",
     software = list(name = "xenium onboard analysis",
                     version = xe_src$analysis_sw_version),
     format = "zarr export (.zarr.zip), not a legacy _outs bundle",
     num_cells = nrow(cells)),
   crop = list(
-    method = paste("single square window placed by hand on the section;",
+    method = paste(if (is.null(ORIGIN_UM))
+                     "single square window, the most lineage-diverse cell of a window-sized grid;"
+                   else "single square window at a chosen origin;",
                    "cells kept iff their centroid is strictly inside, so a",
                    "cell straddling the edge is either wholly in or wholly",
                    "out and its boundary is never clipped"),
@@ -456,9 +391,7 @@ manifest <- list(
     size_um = WINDOW_UM,
     fixture_extent_um = list(x_min = 0, x_max = WINDOW_UM,
                              y_min = 0, y_max = WINDOW_UM),
-    # measured from the image that was written, not recomputed: the two
-    # disagree by a pixel, and a declared size the file does not have is the
-    # kind of thing nobody checks until it misregisters something
+    # from the written image: recomputing from um is a pixel off
     window_px_source = if (have_morph) {
       morph_geom[c("x_min", "x_max", "y_min", "y_max")]
     } else NULL,
@@ -467,12 +400,9 @@ manifest <- list(
     } else NULL),
   counts = list(
     cells = length(keep_ids),
-    # the whole feature axis, as the MEX ships it: panel genes plus every
-    # control row. `genes` is the panel size a reader means by "280-gene".
+    # features: the whole MEX axis with controls; genes: the panel
     features = nrow(sub),
-    # inp@feat_types already holds the vendor strings ("Gene Expression",
-    # "Negative Control Probe", ...), which is why the ifelse above it is a
-    # no-op. Accept both spellings so this does not silently read 0 again.
+    # feat_types holds the vendor strings; both spellings accepted
     genes = sum(feat_types_all %in% c("rna", "Gene Expression")),
     features_detected = uniqueN(tx$feature_name),
     transcripts = nrow(tx),
@@ -555,8 +485,7 @@ manifest <- list(
                   "every reader anchors at (0,0). Add the shift back to",
                   "compare against the source run"),
             -XMIN, -YMIN, WINDOW_UM)),
-  # crop_manifest.json itself is not listed: it describes the archive rather
-  # than coming from the source run, and the published minis omit it too.
+  # crop_manifest.json itself is not listed, as in the other minis
   files = c(
     list(
       fentry("cells.parquet", "cropped", NA,
@@ -578,7 +507,7 @@ manifest <- list(
              "DAPI only, cropped to the window and re-encoded from JPEG-2000 to deflate")),
     lapply(morph_other, function(ch) list(
       file = file.path("morphology_focus", ch), action = "dropped",
-      reason = "non-DAPI channel; all four would put the archive over the 100 MB ceiling",
+      reason = "non-DAPI channel; all four would put the fixture over the 50 MB cap",
       bytes_source = ssize("morphology_focus", ch), bytes_fixture = 0L)),
     list(
       list(file = "analysis.zarr.zip", action = "dropped",
@@ -587,9 +516,6 @@ manifest <- list(
       list(file = "analysis_summary.html", action = "dropped",
            reason = "run-level report that would be stale after cropping",
            bytes_source = ssize("analysis_summary.html"), bytes_fixture = 0L))),
-  # which scripts produced this, and exactly which version of each. The repo
-  # is where they are PUBLISHED, beside the other crops -- the sha256s pin the
-  # content whether or not a commit is named.
   script = list(
     repo = "https://github.com/drieslab/spatial-datasets",
     files = lapply(c("make_xenium_mini.R", "recover_assignment.py",
@@ -598,7 +524,7 @@ manifest <- list(
                    function(f) list(
                      path = file.path("crops", basename(OUTDIR), f),
                      sha256 = paste0(openssl::sha256(
-                       file(file.path(HERE, "mini", f))))))))
+                       file(file.path(HERE, f))))))))
 
 write(toJSON(manifest, auto_unbox = TRUE, pretty = TRUE, digits = NA,
              na = "null"),
@@ -607,18 +533,17 @@ write(toJSON(manifest, auto_unbox = TRUE, pretty = TRUE, digits = NA,
 # --- 7. report and enforce the size cap ------------------------------------
 files <- list.files(OUTDIR, recursive = TRUE, full.names = TRUE)
 rep <- data.table(file = sub(paste0(OUTDIR, "/"), "", files, fixed = TRUE),
-                  mb = round(file.size(files) / 1024^2, 2))
+                  mb = round(file.size(files) / 1e6, 2))
 setorder(rep, -mb)
 cat("\n=== bundle ===\n"); print(rep)
-cat(sprintf("total: %.2f MB   largest file: %.2f MB (cap %d MB)\n",
-            sum(rep$mb), max(rep$mb), SIZE_CAP_MB))
-if (max(rep$mb) > SIZE_CAP_MB) {
-  cat(sprintf("\nWARNING: largest file exceeds the %d MB cap.\n", SIZE_CAP_MB))
-  cat(sprintf("Re-run with a smaller window, e.g. %.0f um.\n",
-              WINDOW_UM * sqrt(SIZE_CAP_MB / max(rep$mb)) * 0.95))
-}
+cat(sprintf("total: %.2f MB (cap %d MB)   largest file: %.2f MB (cap %d MB)\n",
+            sum(rep$mb), TOTAL_CAP_MB, max(rep$mb), SIZE_CAP_MB))
 saveRDS(list(window_um = WINDOW_UM, xmin = XMIN, xmax = XMAX,
              ymin = YMIN, ymax = YMAX, n_cells = length(keep_ids),
              n_tx = nrow(tx), report = rep),
-        file.path(HERE, "mini", "mini_build_info.rds"))
+        file.path(WORK, "mini_build_info.rds"))
+if (max(rep$mb) > SIZE_CAP_MB || sum(rep$mb) > TOTAL_CAP_MB) {
+  fail(sprintf("over the size cap; re-run with a smaller window, e.g. %.0f um",
+               WINDOW_UM * sqrt(TOTAL_CAP_MB / max(sum(rep$mb), max(rep$mb))) * 0.95))
+}
 cat("\nMINI BUILD OK ->", OUTDIR, "\n")
