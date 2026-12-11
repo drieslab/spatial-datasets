@@ -1,18 +1,8 @@
 #!/usr/bin/env python3
-# ---------------------------------------------------------------------------
-# Apply a minimal patch to a vendor experiment.xenium.
+# Applies {"set": {...}, "delete": [...]} to a vendor experiment.xenium; "set"
+# only changes keys the file has. Python, as jsonlite would re-round its floats.
 #
 #   python3 patch_experiment.py --src <in> --out <out> --patch <patch.json>
-#
-# <patch.json> is {"set": {...}, "delete": [...]}. Keys in "set" must already
-# exist in the source: this edits the vendor schema, it never extends it.
-# Crop provenance belongs in crop_manifest.json, not here.
-#
-# Python, not R: jsonlite's digits = NA is 15 significant digits, so a
-# read/write round trip silently altered nine vendor floats nothing had asked
-# to change. Python's json emits the shortest text that round-trips, which is
-# what the vendor wrote, so unnamed fields come out byte-identical.
-# ---------------------------------------------------------------------------
 import argparse, json, sys
 
 ap = argparse.ArgumentParser()
@@ -29,11 +19,11 @@ with open(a.patch) as fh:
 dele = patch.get("delete", [])
 if not isinstance(dele, list):
     # a bare string would be iterated character by character, deleting nothing
-    sys.exit("patch 'delete' must be a list, got %s" % type(dele).__name__)
+    sys.exit("[patch_experiment] patch 'delete' must be a list, got %s" % type(dele).__name__)
 
 unknown = [k for k in patch.get("set", {}) if k not in xe]
 if unknown:
-    sys.exit("refusing to add non-vendor keys to experiment.xenium: %s"
+    sys.exit("[patch_experiment] refusing to add non-vendor keys to experiment.xenium: %s"
              % ", ".join(sorted(unknown)))
 
 for k, v in patch.get("set", {}).items():

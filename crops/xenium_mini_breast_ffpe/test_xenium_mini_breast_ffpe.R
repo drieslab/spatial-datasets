@@ -1,33 +1,19 @@
 #!/usr/bin/env Rscript
-# =============================================================================
-# Acceptance tests for the xenium_mini_breast_ffpe fixture.
+# Acceptance test for xenium_mini_breast_ffpe; exits 1 if any check fails.
 #
-#   XENIUM_MINI_DIR=/path/to/xenium_mini_breast_ffpe \
+#   XENIUM_MINI_DIR=<fixture> [XENIUM_SOURCE_DIR=<source bundle> XENIUM_TEST_PIXEL_EXACT=1] \
 #     Rscript test_xenium_mini_breast_ffpe.R
-#
-# Every test must pass for the fixture to be publishable. Exits 1 otherwise.
-#
-# Two tests need things only the machine that cut the crop has, and SKIP
-# cleanly elsewhere rather than failing: the pixel-exact image comparison
-# needs the source run, and that comparison needs a python with tifffile
-# because the source image is JPEG-2000 (compression 34712), which GDAL here
-# cannot open. A skip is not a pass; the summary counts them separately.
-# =============================================================================
 suppressMessages({
     library(arrow); library(data.table); library(jsonlite); library(terra)
     library(Matrix)
 })
 suppressMessages(library(Giotto))
 
-DIR <- Sys.getenv("XENIUM_MINI_DIR", unset = file.path(
-    "/projectnb/rd-spat/HOME/vjarzabe/Xenium_Tutorial/scc_xenium_tutorial",
-    "mini", "data", "xenium_mini_breast_ffpe"))
-SRC <- Sys.getenv("XENIUM_SOURCE_DIR", unset = file.path(
-    "/projectnb/rd-spat/DATA/Public_data/2026_Atera_preprint",
-    "Human_Breast_Biomarkers_S1_Bot_xe_outs"))
-PYTHON <- Sys.getenv("XENIUM_MINI_PYTHON",
-                     "/share/pkg.8/python3/3.13.8/install/bin/python3")
-stopifnot("fixture directory not found" = dir.exists(DIR))
+DIR    <- Sys.getenv("XENIUM_MINI_DIR")
+SRC    <- Sys.getenv("XENIUM_SOURCE_DIR")   # the source bundle, for the pixel-exact check
+PYTHON <- Sys.getenv("XENIUM_MINI_PYTHON", "python3")
+if (!nzchar(DIR) || !dir.exists(DIR))
+    stop("[test_xenium_mini] set XENIUM_MINI_DIR to the fixture directory", call. = FALSE)
 cat("fixture:", DIR, "\n")
 
 RESULTS <- list()
@@ -55,9 +41,7 @@ bc    <- fread(file.path(DIR, "cell_feature_matrix/barcodes.tsv.gz"), header = F
 ft    <- fread(file.path(DIR, "cell_feature_matrix/features.tsv.gz"), header = FALSE)
 mtx   <- readMM(gzfile(file.path(DIR, "cell_feature_matrix/matrix.mtx.gz")))
 
-# ------------------------------------------------------------------ test 1 --
-# The whole point of writing the legacy layout: this must work with no
-# arguments beyond the directory, on a released stack, with no GiottoDisk.
+# the point of the legacy layout: default arguments, no GiottoDisk
 cat("\n== 1. importer, default arguments ==\n")
 g <- tryCatch(createGiottoXeniumObject(xenium_dir = DIR),
               error = function(e) {ok("1. createGiottoXeniumObject(defaults)", FALSE,
@@ -72,7 +56,6 @@ if (!is.null(g)) {
     if (dir.exists(te)) unlink(te, recursive = TRUE)
 }
 
-# ------------------------------------------------------------------ test 2 --
 cat("\n== 2. downstream pipeline ==\n")
 if (is.null(g)) {
     skip("2. filter->norm->HVF->PCA->kNN->Leiden", "importer failed")
@@ -92,10 +75,6 @@ if (is.null(g)) {
        sprintf("%d clusters", nclust))
 }
 
-# ------------------------------------------------------------------ test 3 --
-# The fixture must describe itself truthfully: crop_manifest.json is the only
-# machine-readable record a downloader gets, so every count in it is checked
-# against the files rather than taken on trust.
 cat("\n== 3. crop_manifest agrees with the archive ==\n")
 cnt <- man$counts
 ok("3a. counts.cells == cells.parquet",        cnt$cells == nrow(cells),
@@ -119,7 +98,6 @@ ok("3i. no dropped file is present",
    !any(vapply(man$files$file[man$files$action == "dropped"],
                function(f) file.exists(file.path(DIR, f)), logical(1))))
 
-# ------------------------------------------------------------------ test 4 --
 cat("\n== 4. image registration ==\n")
 img_rel <- unlist(xe$images)
 if (!length(img_rel) || !file.exists(file.path(DIR, img_rel))) {
@@ -127,16 +105,12 @@ if (!length(img_rel) || !file.exists(file.path(DIR, img_rel))) {
 } else {
     ok("4a. experiment.xenium images[] resolves", TRUE, img_rel)
     r <- rast(file.path(DIR, img_rel))
-    # against the manifest, not against window/pixel_size recomputed here:
-    # the declared size is what a reader builds an extent from, so it is the
-    # number that has to be true of the file
+    # the declared size, which a reader builds the extent from
     dec <- man$crop$image_size_px
     ok("4b. raster == crop_manifest image_size_px",
        nrow(r) == dec$height && ncol(r) == dec$width,
        sprintf("%d x %d px, declared %d x %d", ncol(r), nrow(r),
                dec$width, dec$height))
-    # and the declared size must still be the window, to within the rounding
-    # of one pixel edge
     want <- (EXT$x_max - EXT$x_min) / PXUM
     ok("4b2. declared size is the window +/- 1 px",
        abs(dec$width - want) <= 1 && abs(dec$height - want) <= 1,
@@ -156,17 +130,13 @@ if (is.null(g)) {
         inside  <- terra::extract(dr, pv, fun = mean, na.rm = TRUE, ID = FALSE)[[1]]
         overall <- terra::global(dr, "mean", na.rm = TRUE)[1, 1]
         ratio   <- mean(inside, na.rm = TRUE) / overall
-        # A misregistered crop still has bright tissue, so "nonzero" proves
-        # nothing; the cells must be brighter than the field they sit in.
+        # a misregistered crop is still bright, so cells must beat the field
         ok("4c. DAPI is brighter inside cells", ratio > 2,
            sprintf("ratio %.2f", ratio))
     }
 }
 
-# ------------------------------------------------------------------ test 4d -
-# Pixel-exact against the untouched source, at the original coordinates. This
-# is the only test that can catch an off-by-one in the crop window itself.
-# ~4.4 GB and several minutes, so it is opt-in: XENIUM_TEST_PIXEL_EXACT=1
+# the only check that catches an off-by-one window; opt-in, as it reads ~4.4 GB
 src_img <- file.path(SRC, "morphology_focus", basename(img_rel))
 if (!nzchar(Sys.getenv("XENIUM_TEST_PIXEL_EXACT"))) {
     skip("4d. cropped image == source window", "set XENIUM_TEST_PIXEL_EXACT=1")
@@ -180,9 +150,7 @@ if (!nzchar(Sys.getenv("XENIUM_TEST_PIXEL_EXACT"))) {
         "import sys, numpy as np, tifffile",
         "src, cut, x0, y0 = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])",
         "a = np.squeeze(tifffile.imread(cut))",
-        # page 0, which is what crop_morphology.py read. series[0].levels[0]
-        # returns (pages, y, x) here, so slicing it by y hits the page axis
-        # and silently yields an empty array rather than an error.
+        # page 0, as crop_morphology.py reads: series[0].levels[0] is (pages, y, x)
         "with tifffile.TiffFile(src) as tf:",
         "    full = tf.pages[0].asarray()",
         "b = full[y0:y0+a.shape[0], x0:x0+a.shape[1]]",
@@ -197,19 +165,13 @@ if (!nzchar(Sys.getenv("XENIUM_TEST_PIXEL_EXACT"))) {
        any(grepl("^EQUAL", out)), paste(tail(out, 1), collapse = " "))
 }
 
-# ------------------------------------------------------------------ test 5 --
 cat("\n== 5. size ==\n")
-# Not the lung fixture's flat 50 MB total: this crop carries a transcript
-# table and an image, so the rule it was built to is per-file <= 50 MB with a
-# 100 MB ceiling on the archive, which is what GitHub and the manifest care
-# about.
+# the lung fixture's rule: 50 MB for the whole fixture, unpacked
 fs  <- file.size(list.files(DIR, recursive = TRUE, full.names = TRUE))
 tot <- sum(fs)
-ok("5a. largest file <= 50 MB", max(fs) <= 50 * 1024^2,
-   sprintf("%.2f MB", max(fs) / 1024^2))
-ok("5b. fixture <= 100 MB", tot <= 100 * 1024^2, sprintf("%.2f MB", tot / 1024^2))
+ok("5a. largest file <= 50 MB", max(fs) <= 50e6, sprintf("%.2f MB", max(fs) / 1e6))
+ok("5b. fixture <= 50 MB", tot <= 50e6, sprintf("%.2f MB", tot / 1e6))
 
-# ------------------------------------------------------------------ test 6 --
 cat("\n== 6. internal consistency ==\n")
 keep <- cells$cell_id
 tol  <- 1e-6
@@ -226,8 +188,7 @@ a6 <- min(cb$vertex_x) > EXT$x_min - bnd && max(cb$vertex_x) < EXT$x_max + bnd &
 a7 <- xe$num_cells == nrow(cells)
 a8 <- ncol(mtx) == nrow(cells) && nrow(mtx) == nrow(ft)
 a9 <- is.null(xe$xenium_explorer_files)
-# The nucleus layer is the one place cell_id is NOT a key (see the manifest's
-# deviations), so it is checked as a subset, not for equality.
+# nucleus rings do not key on cell_id (see the manifest), so a subset check
 a10 <- all(nb$cell_id %chin% keep)
 for (x in list(
     list("6a. boundary cell_ids subset of cells.parquet", a1),
@@ -242,7 +203,6 @@ for (x in list(
     list("6j. nucleus cell_ids subset of cells.parquet",  a10)))
     ok(x[[1]], x[[2]])
 
-# -------------------------------------------------------------------- done --
 cat("\n================ SUMMARY ================\n")
 for (r in RESULTS) cat(sprintf("%-4s %s\n", r$state, r$name))
 st <- vapply(RESULTS, function(r) r$state, character(1))

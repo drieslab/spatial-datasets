@@ -1,17 +1,6 @@
 #!/usr/bin/env python3
-"""Recover per-transcript cell assignment for the Xenium mini from the vendor
-segmentation masks.
-
-The transcripts zarr carries no per-transcript cell_id -- its tile arrays are
-codeword_identity, gene_identity, gene_offset, id, location, quality_score,
-status, uuid, valid.  The assignment lives in cells.zarr as masks/1, 10x's own
-cell-segmentation label raster, whose value at a pixel is the 1-based row index
-into the cells array.  masks/0 is the matching nucleus raster.
-
-Validated before use: the 32-bit cell_id encoding reproduces all 254,480
-staged cell_id strings exactly, and the mask label at a cell centroid equals
-its row index + 1 for 400/400 sampled cells.
-"""
+"""Recovers each transcript's cell_id and overlaps_nucleus for the Xenium mini
+from 10x's label masks (cells.zarr masks/1 and masks/0)."""
 import argparse, json, zipfile
 import numpy as np, imagecodecs
 import pyarrow as pa, pyarrow.parquet as pq
@@ -99,9 +88,7 @@ def main():
     lab = cell_mask[py, px]                      # 0 = background
     nlab = nuc_mask[py, px]
 
-    # Referential integrity: a transcript may fall in a cell whose centroid is
-    # outside the window, and that cell is not in cells.parquet. Pointing at it
-    # would be a dangling reference, so it stays UNASSIGNED and is counted.
+    # a cell outside the window is not shipped, so its transcripts stay UNASSIGNED
     keep = set(pq.read_table(a.keep_cells, columns=["cell_id"]).column("cell_id").to_pylist())
     name = np.where(lab > 0, all_ids[np.clip(lab, 1, len(all_ids)) - 1], "UNASSIGNED")
     in_fixture = np.fromiter((n in keep for n in name), dtype=bool, count=len(name))
@@ -119,8 +106,7 @@ def main():
     print("overlaps_nucleus       : %d (%.4f)" % (int((nlab > 0).sum()), (nlab > 0).mean()))
 
     if a.stats_out:
-        # the builder writes these into crop_manifest.json, so they are
-        # measured here rather than restated by hand from this log
+        # the builder writes these into crop_manifest.json
         with open(a.stats_out, "w") as fh:
             json.dump({"transcripts": n,
                        "in_cell_per_mask": int((lab > 0).sum()),
@@ -132,7 +118,7 @@ def main():
     if a.out:
         cols = {c: tx.column(c) for c in tx.column_names}
         cols["cell_id"] = pa.array(final, type=pa.string())
-        cols["overlaps_nucleus"] = pa.array((nlab > 0).astype(np.int32), type=pa.int32())
+        cols["overlaps_nucleus"] = pa.array((nlab > 0).astype(np.uint8), type=pa.uint8())
         pq.write_table(pa.table(cols).select(tx.column_names), a.out, compression="zstd")
         print("\nwrote %s" % a.out)
 
